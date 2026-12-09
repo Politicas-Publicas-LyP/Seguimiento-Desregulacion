@@ -89,7 +89,7 @@ elif IA_PROVEEDOR == 'claude_code':
     # topes moderados para no comerle el cupo de la sesión.
     IA_DELAY_SEGUNDOS = 2.0
     IA_MAX_CONSULTAS = 40
-    IA_MAX_POR_CASO = 6
+    IA_MAX_POR_CASO = 15
 else:
     # Topes para no pasarnos de la cuota gratuita de Gemini:
     IA_DELAY_SEGUNDOS = 6.0  # pausa entre consultas (límite por minuto del tier gratuito)
@@ -149,7 +149,7 @@ BORA_PROXY_TOKEN = os.environ.get('BORA_PROXY_TOKEN', '')
 BORA_PROXY_LECTORES = [f"lector-{i}" for i in range(1, 9)]
 BORA_PROXY_TIMEOUT = 75          # cada intento fallido tarda ~40 s en Cloudflare
 BORA_PROXY_MAX_FALLOS = 2        # tras N URLs sin ningún lector OK, se deja de insistir
-_proxy_estado = {'idx': 0, 'fallos_seguidos': 0}
+_proxy_estado = {'idx': 0, 'fallos_seguidos': 0, 'ultimo_motivo': ''}
 # Último lector que funcionó: se guarda en este archivo (lo commitea el workflow) y
 # la próxima corrida arranca por ahí, sin perder ~40 s por cada lector caído.
 ARCHIVO_LECTOR_PROXY = '.lector_proxy'
@@ -405,7 +405,15 @@ def _get_via_proxy(url):
         try:
             r = requests.get(BORA_PROXY_URL, params={'url': url, 'n': nombre},
                              headers=h, timeout=BORA_PROXY_TIMEOUT)
-            if r.status_code < 500:
+            if r.status_code == 403 and 'No autorizado' in r.text[:100]:
+                # Lo rechaza el propio Worker: BORA_PROXY_TOKEN no coincide con el
+                # TOKEN de Cloudflare. Cambiar de lector no sirve.
+                _proxy_estado['fallos_seguidos'] = BORA_PROXY_MAX_FALLOS
+                _proxy_estado['ultimo_motivo'] = ("el Worker rechazó el token "
+                                                  "(BORA_PROXY_TOKEN no coincide)")
+                print(f"  ❌ Proxy: {_proxy_estado['ultimo_motivo']}")
+                return None
+            if r.status_code < 500 and r.status_code not in (403, 429):
                 _proxy_estado['fallos_seguidos'] = 0
                 try:
                     with open(ARCHIVO_LECTOR_PROXY, 'w', encoding='utf-8') as f:
@@ -413,6 +421,10 @@ def _get_via_proxy(url):
                 except OSError:
                     pass
                 return r
+            # 403/429 = el BORA bloqueó a ese lector (p. ej. quedó ubicado fuera de
+            # Sudamérica); 5xx = el lector no conectó. En ambos casos: otro lector.
+            _proxy_estado['ultimo_motivo'] = (f"el BORA respondió {r.status_code} a "
+                                              f"todos los lectores del proxy")
             print(f"  ⚠️  Proxy ({nombre}): status {r.status_code}; pruebo otro lector")
         except requests.exceptions.RequestException as e:
             print(f"  ⚠️  Proxy ({nombre}): error de red ({e}); pruebo otro lector")
@@ -830,7 +842,11 @@ def escanear_boletin():
         print(f"  ✅ Texto completo leído. Fallos de lectura: {fallos}/{total} ({frac_fallos:.0%}).")
         if frac_fallos > MAX_FRACCION_FALLOS_LECTURA:
             msg = (f"No se pudo leer el cuerpo de {fallos} de {total} normas "
-                   f"({frac_fallos:.0%}). Posible bloqueo del BORA o cambio de HTML. "
+                   f"({frac_fallos:.0%}). "
+                   + (f"Causa detectada: {_proxy_estado['ultimo_motivo']}. "
+                      if _proxy_estado.get('ultimo_motivo') else
+                      "Posible bloqueo del BORA o cambio de HTML. ")
+                   + f"La IA y el matching trabajaron solo con título y resumen de Vigía. "
                    f"Las coincidencias de hoy pueden ser incompletas: revisar manualmente.")
             print(f"  ⚠️  {msg}")
             enviar_alerta_error("Lectura de texto completo degradada", msg)
