@@ -29,12 +29,28 @@ EMAIL_DESTINO = os.environ.get('EMAIL_DESTINO', '')
 SMTP_HOST = os.environ.get('SMTP_HOST') or 'smtp.gmail.com'
 SMTP_PORT = int(os.environ.get('SMTP_PORT') or '587')
 
-# ─── CAPA DE IA (confirmación de coincidencias con Gemini) ───────────────────
+# ─── CAPA DE IA (confirmación de coincidencias con Claude / Gemini) ──────────
 # El filtro de keywords PRESELECCIONA candidatos; la IA confirma cuáles son
 # coincidencias reales (la norma efectivamente modifica/deroga/crea lo del caso)
 # y descarta las que solo comparten vocabulario. Apagada por defecto: si USAR_IA
 # no es "true", el radar funciona igual que ahora (solo keywords).
 USAR_IA = (os.environ.get('USAR_IA', 'false').lower() == 'true')
+
+# Proveedor de IA. Por defecto se usa la API de Claude (Anthropic) si está el
+# secret ANTHROPIC_API_KEY; si no, cae a Gemini (comportamiento anterior).
+# Se puede forzar con la variable IA_PROVEEDOR = "claude" | "gemini".
+ANTHROPIC_API_KEY = os.environ.get('ANTHROPIC_API_KEY', '')
+# Haiku es el modelo más barato y rápido; alcanza para clasificar normas.
+# Si se quiere más matiz: CLAUDE_MODEL=claude-sonnet-5-5.
+CLAUDE_MODEL = os.environ.get('CLAUDE_MODEL') or 'claude-haiku-5-5'
+CLAUDE_API_URL = "https://api.anthropic.com/v1/messages"
+# Alternativa sin API key: Claude Code ("claude -p") con la sesión del plan de
+# Claude (Team) de un usuario. Se activa cargando el secret CLAUDE_CODE_OAUTH_TOKEN
+# (generado en la PC con "claude setup-token"). Consume de los límites de uso de
+# ese usuario, no de créditos de API.
+CLAUDE_CODE_OAUTH_TOKEN = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', '')
+CLAUDE_CODE_MODEL = os.environ.get('CLAUDE_CODE_MODEL') or 'haiku'
+
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '')
 # Modelo configurable. Por defecto flash-lite: tiene MÁS cupo gratuito (más
 # pedidos por minuto y por día) y sufre menos saturación (HTTP 503) que el flash
@@ -42,11 +58,43 @@ GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '')
 # Si querés más matiz de razonamiento: GEMINI_MODEL=gemini-2.5-flash.
 GEMINI_MODEL = os.environ.get('GEMINI_MODEL') or 'gemini-2.5-flash-lite'
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-IA_DELAY_SEGUNDOS = 6.0      # pausa entre consultas para respetar el límite por minuto del tier gratuito
+_prov = (os.environ.get('IA_PROVEEDOR') or '').strip().lower()
+if _prov not in ('claude', 'claude_code', 'gemini'):
+    # Prioridad: API key de Claude > token del plan (Claude Code) > Gemini.
+    if ANTHROPIC_API_KEY:
+        _prov = 'claude'
+    elif CLAUDE_CODE_OAUTH_TOKEN:
+        _prov = 'claude_code'
+    elif GEMINI_API_KEY:
+        _prov = 'gemini'
+    else:
+        _prov = 'claude'
+IA_PROVEEDOR = _prov
+IA_MODELO, IA_API_KEY, IA_SECRET = {
+    'claude': (CLAUDE_MODEL, ANTHROPIC_API_KEY, 'ANTHROPIC_API_KEY'),
+    'claude_code': (CLAUDE_CODE_MODEL, CLAUDE_CODE_OAUTH_TOKEN, 'CLAUDE_CODE_OAUTH_TOKEN'),
+    'gemini': (GEMINI_MODEL, GEMINI_API_KEY, 'GEMINI_API_KEY'),
+}[IA_PROVEEDOR]
+
 IA_MAX_CHARS_NORMA = 8000    # recorte del texto de la norma que se manda a la IA
-# Topes para no pasarnos de la cuota gratuita de Gemini:
-IA_MAX_CONSULTAS = 20        # máximo de consultas a la IA por corrida
-IA_MAX_POR_CASO = 4          # máximo de normas por caso que se mandan a la IA (evita
+if IA_PROVEEDOR == 'claude':
+    # API paga (créditos de la cuenta): sin cuota gratuita que cuidar. Los topes
+    # quedan solo como freno de gasto ante un día anómalo. Costo estimado con
+    # Haiku: ~2.500 tokens por consulta → centavos de dólar por corrida.
+    IA_DELAY_SEGUNDOS = 1.0
+    IA_MAX_CONSULTAS = 80
+    IA_MAX_POR_CASO = 8
+elif IA_PROVEEDOR == 'claude_code':
+    # Consume de los límites del plan del usuario (compartidos con su uso diario):
+    # topes moderados para no comerle el cupo de la sesión.
+    IA_DELAY_SEGUNDOS = 2.0
+    IA_MAX_CONSULTAS = 40
+    IA_MAX_POR_CASO = 6
+else:
+    # Topes para no pasarnos de la cuota gratuita de Gemini:
+    IA_DELAY_SEGUNDOS = 6.0  # pausa entre consultas (límite por minuto del tier gratuito)
+    IA_MAX_CONSULTAS = 20    # máximo de consultas a la IA por corrida
+    IA_MAX_POR_CASO = 4      # máximo de normas por caso que se mandan a la IA (evita
                              # que una tanda —p. ej. 15 asignaciones de frecuencias—
                              # consuma toda la cuota confirmando lo mismo una y otra vez)
 
@@ -880,8 +928,130 @@ def cruzar_con_base(normas, df):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# MÓDULO 3-BIS: CONFIRMACIÓN CON IA (Gemini)
+# MÓDULO 3-BIS: CONFIRMACIÓN CON IA (Claude, con Gemini como alternativa)
 # ═══════════════════════════════════════════════════════════════════════════════
+
+def _consultar_claude(prompt: str) -> str:
+    """Consulta la API de Claude (Messages API) y devuelve el texto de la respuesta.
+    Lanza una excepción con el motivo concreto si algo falla (para diagnóstico)."""
+    headers_ia = {
+        # La key va en un header: nunca aparece en el log ni en los emails.
+        "x-api-key": ANTHROPIC_API_KEY,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+    body = {
+        "model": CLAUDE_MODEL,
+        "max_tokens": 800,
+        "temperature": 0,
+        "system": "Respondés exclusivamente con un objeto JSON válido, sin texto antes ni después.",
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    # Errores de configuración: no tiene sentido reintentar.
+    NO_REINTENTAR = (401, 403, 404)
+    esperas = [0, 5, 15, 30]
+    ultimo_error = None
+    for espera in esperas:
+        if espera:
+            time.sleep(espera)
+        try:
+            r = requests.post(CLAUDE_API_URL, json=body, headers=headers_ia, timeout=60)
+        except requests.exceptions.RequestException as e:
+            ultimo_error = RuntimeError(f"red: {e}")
+            continue
+        if r.status_code == 400:
+            txt = r.text[:300]
+            # Sin saldo en la organización de la Console → tratar como cuota agotada.
+            if 'credit balance' in txt.lower() or 'billing' in txt.lower():
+                raise RuntimeError(f"CUOTA (sin créditos de API): {txt[:160]}")
+            # Algunos modelos no aceptan 'temperature': reintentar sin el campo.
+            if 'temperature' in txt.lower() and 'temperature' in body:
+                body.pop('temperature')
+                ultimo_error = RuntimeError(f"HTTP 400: {txt[:160]}")
+                continue
+            raise RuntimeError(f"HTTP 400: {txt}")
+        if r.status_code in NO_REINTENTAR:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+        if r.status_code == 429:
+            # Límite de velocidad (no de saldo): esperar lo que indique la API.
+            try:
+                pausa = min(60, int(float(r.headers.get('retry-after', '10'))))
+            except ValueError:
+                pausa = 10
+            time.sleep(pausa)
+            ultimo_error = RuntimeError(f"HTTP 429: {r.text[:160]}")
+            continue
+        if r.status_code != 200:
+            # 500 / 529 (saturado): transitorio → reintentar con más espera.
+            ultimo_error = RuntimeError(f"HTTP {r.status_code}: {r.text[:160]}")
+            continue
+        data = r.json()
+        textos = [b.get("text", "") for b in (data.get("content") or [])
+                  if b.get("type") == "text" and b.get("text")]
+        if not textos:
+            ultimo_error = RuntimeError(
+                f"respuesta sin texto (stop_reason={data.get('stop_reason', '?')})")
+            continue
+        return " ".join(textos)
+    raise ultimo_error
+
+
+def _consultar_claude_code(prompt: str) -> str:
+    """Consulta a Claude mediante Claude Code en modo no interactivo ("claude -p"),
+    autenticado con el plan del usuario (CLAUDE_CODE_OAUTH_TOKEN). El prompt va por
+    stdin y la respuesta vuelve en JSON ({"result": ..., "is_error": ...})."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile
+    exe = shutil.which('claude')
+    if not exe:
+        raise RuntimeError("no está instalado Claude Code (comando 'claude') en el runner")
+    cmd = [exe, '-p', '--output-format', 'json', '--model', CLAUDE_CODE_MODEL,
+           '--max-turns', '1']
+    esperas = [0, 10, 30]
+    ultimo_error = None
+    # Carpeta vacía como directorio de trabajo: que no lea archivos del repo.
+    with tempfile.TemporaryDirectory() as cwd:
+        for espera in esperas:
+            if espera:
+                time.sleep(espera)
+            try:
+                r = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
+                                   timeout=180, cwd=cwd, env=os.environ.copy())
+            except subprocess.TimeoutExpired:
+                ultimo_error = RuntimeError("timeout de claude -p")
+                continue
+            salida = (r.stdout or '').strip()
+            try:
+                data = json.loads(salida) if salida else {}
+            except ValueError:
+                data = {}
+            resultado = str(data.get('result') or '')
+            detalle = (resultado or r.stderr or salida)[:200]
+            baja = detalle.lower()
+            if data.get('is_error') or r.returncode != 0 or not resultado:
+                # Límite de uso del plan alcanzado → tratar como cuota agotada.
+                if 'limit' in baja and ('usage' in baja or 'reached' in baja or 'reset' in baja):
+                    raise RuntimeError(f"CUOTA (límite del plan): {detalle}")
+                # Token inválido o vencido: no tiene sentido reintentar.
+                if any(k in baja for k in ('invalid api key', 'oauth', 'unauthorized',
+                                           'authentication', 'login', '401')):
+                    raise RuntimeError(f"autenticación de Claude Code: {detalle}")
+                ultimo_error = RuntimeError(f"claude -p (código {r.returncode}): {detalle}")
+                continue
+            return resultado
+    raise ultimo_error
+
+
+def _consultar_ia(prompt: str) -> str:
+    """Despacha la consulta al proveedor configurado (IA_PROVEEDOR)."""
+    if IA_PROVEEDOR == 'claude':
+        return _consultar_claude(prompt)
+    if IA_PROVEEDOR == 'claude_code':
+        return _consultar_claude_code(prompt)
+    return _consultar_gemini(prompt)
+
 
 def _consultar_gemini(prompt: str) -> str:
     """Hace una consulta a la API de Gemini y devuelve el texto de la respuesta.
@@ -986,7 +1156,7 @@ def leer_explicaciones():
 
 
 def confirmar_con_ia(id_caso, accion, desc_caso, texto_norma):
-    """Le pide a Gemini un VEREDICTO sobre la relación entre la norma y el caso:
+    """Le pide a la IA un VEREDICTO sobre la relación entre la norma y el caso:
       - "actua":  la norma ACTÚA sobre el objetivo del caso (lo deroga, modifica,
                   sustituye, crea, disuelve o reglamenta). Exige citar la EVIDENCIA.
       - "tema":   es del mismo tema/organismo pero no actúa sobre el objetivo.
@@ -1031,7 +1201,7 @@ Respondé SOLO con un JSON válido, sin texto adicional:
 {{"veredicto": "actua"|"tema"|"no", "evidencia": "<cita textual breve de la norma, o vacío>", \
 "razon": "<una frase: qué hace la norma y por qué ese veredicto>"}}"""
     try:
-        txt = _consultar_gemini(prompt).strip()
+        txt = _consultar_ia(prompt).strip()
         m = re.search(r'\{.*\}', txt, re.DOTALL)
         if not m:
             # Respuesta sin JSON: incierto → None (se conserva para revisión manual).
@@ -1053,12 +1223,12 @@ def confirmar_alertas_con_ia(alertas):
         "actúa" sin evidencia citada. No se descarta: va en naranja.
       - descartadas: solo menciona/usa al organismo o comparte vocabulario.
     Ante un error/duda de la IA, NO se pierde la candidata (queda en 'confirmadas' con nota)."""
-    if not GEMINI_API_KEY:
-        msg = ("USAR_IA está activado pero falta GEMINI_API_KEY. Se envían las "
-               "coincidencias por keywords sin el filtro de IA. Cargá el secret "
-               "GEMINI_API_KEY o poné USAR_IA=false.")
+    if not IA_API_KEY:
+        msg = (f"USAR_IA está activado pero falta {IA_SECRET}. Se envían las "
+               f"coincidencias por keywords sin el filtro de IA. Cargá el secret "
+               f"{IA_SECRET} o poné USAR_IA=false.")
         print(f"  ⚠️  {msg}")
-        enviar_alerta_error("IA activada sin GEMINI_API_KEY", msg)
+        enviar_alerta_error(f"IA activada sin {IA_SECRET}", msg)
         return alertas, [], []
 
     # Repartir candidatas para NO pasarnos de la cuota: se mandan a la IA hasta
@@ -1122,9 +1292,19 @@ def confirmar_alertas_con_ia(alertas):
     if cuota_agotada:
         enviar_alerta_error(
             "Cuota de IA agotada hoy",
-            "Se agotó la cuota gratuita de Gemini y varias coincidencias quedaron SIN "
-            "revisar por IA (se muestran igual, marcadas). Suele resetearse al día "
-            "siguiente; si pasa seguido, conviene subir el modelo/plan o afinar keywords.")
+            ("Se quedó sin créditos la organización de la Claude Console y varias "
+             "coincidencias quedaron SIN revisar por IA (se muestran igual, marcadas). "
+             "Revisar el saldo en platform.claude.com > Billing (los créditos mensuales "
+             "del plan se renuevan con cada ciclo de facturación).")
+            if IA_PROVEEDOR == 'claude' else
+            ("Se alcanzó el límite de uso del plan de Claude del usuario cuyo token usa "
+             "el Radar (CLAUDE_CODE_OAUTH_TOKEN), y varias coincidencias quedaron SIN "
+             "revisar por IA (se muestran igual, marcadas). El límite se restablece solo; "
+             "si pasa seguido, conviene pasar a créditos de API (ANTHROPIC_API_KEY).")
+            if IA_PROVEEDOR == 'claude_code' else
+            ("Se agotó la cuota gratuita de Gemini y varias coincidencias quedaron SIN "
+             "revisar por IA (se muestran igual, marcadas). Suele resetearse al día "
+             "siguiente; si pasa seguido, conviene subir el modelo/plan o afinar keywords."))
     return confirmadas, revisar, descartadas
 
 
@@ -1493,13 +1673,13 @@ def ejecutar_radar():
 
     print(f"\n📊 Coincidencias por keywords: {len(alertas)} | {normas_ignoradas} de RRHH filtradas.")
 
-    # --- FASE 4: confirmación con IA (Gemini) ---
+    # --- FASE 4: confirmación con IA (Claude / Gemini) ---
     # El filtro de keywords ya preseleccionó candidatas; la IA descarta las que
     # solo comparten vocabulario. Apagada por defecto (USAR_IA).
     descartadas_ia = []
     revisar_ia = []
     if USAR_IA and alertas:
-        print(f"\n🤖 Confirmando {len(alertas)} candidata(s) con IA ({GEMINI_MODEL})...")
+        print(f"\n🤖 Confirmando {len(alertas)} candidata(s) con IA ({IA_PROVEEDOR}: {IA_MODELO})...")
         alertas, revisar_ia, descartadas_ia = confirmar_alertas_con_ia(alertas)
         print(f"📊 Tras IA: {len(alertas)} firmes, {len(revisar_ia)} para revisar, "
               f"{len(descartadas_ia)} descartadas.")

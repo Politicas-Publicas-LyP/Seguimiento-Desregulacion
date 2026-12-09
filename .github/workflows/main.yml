@@ -64,6 +64,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Instalar Claude Code (solo si se usa el plan de Claude)
+        if: steps.chequeo.outputs.correr == 'si'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            npm install -g @anthropic-ai/claude-code
+            claude --version
+          else
+            echo "Sin CLAUDE_CODE_OAUTH_TOKEN: no hace falta Claude Code."
+          fi
+
       - name: ¿Es el último intento del día?
         id: intento
         if: steps.chequeo.outputs.correr == 'si'
@@ -97,10 +109,20 @@ jobs:
           FUENTE_DATOS: ${{ vars.FUENTE_DATOS }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-          # --- Capa de IA (Gemini) ---
-          # Activar poniendo la variable USAR_IA = true y cargando el secret GEMINI_API_KEY.
-          # GEMINI_MODEL es opcional (por defecto gemini-2.5-flash-lite).
+          # --- Capa de IA (Claude por defecto; Gemini como alternativa) ---
+          # Activar con la variable USAR_IA = true y el secret ANTHROPIC_API_KEY
+          # (API key de la organización de la Claude Console vinculada al plan).
+          # CLAUDE_MODEL es opcional (por defecto claude-haiku-5-5).
+          # IA_PROVEEDOR opcional: "claude", "claude_code" o "gemini". Si no se define:
+          # ANTHROPIC_API_KEY > CLAUDE_CODE_OAUTH_TOKEN > GEMINI_API_KEY.
           USAR_IA: ${{ vars.USAR_IA }}
+          IA_PROVEEDOR: ${{ vars.IA_PROVEEDOR }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
+          # Alternativa sin API key: plan de Claude vía Claude Code. Secret generado en
+          # la PC con "claude setup-token". CLAUDE_CODE_MODEL opcional (por defecto haiku).
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CLAUDE_CODE_MODEL: ${{ vars.CLAUDE_CODE_MODEL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           # --- Fuente primaria de normas (Vigía con fallback a BORA) ---
