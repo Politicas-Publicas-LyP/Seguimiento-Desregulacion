@@ -666,10 +666,15 @@ def cargar_archivo_robusto():
 # MÓDULO 2: ESCANEO DEL BORA (solo Primera Sección)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# Identidad con la que el Radar lee el BORA. IMPORTANTE: el BORA bloquea ("Acceso
+# automatizado no permitido", HTTP 403) a los programas que se hacen pasar por un
+# navegador (User-Agent de Chrome) o que usan el de herramientas genéricas (curl,
+# python-requests). Deja pasar a un bot que se identifica honestamente. Verificado
+# el 16/12/2026: Chrome/curl/requests → 403; "RadarLyP/1.0 (+url)" → 200 con 72 normas.
+# No volver a poner un User-Agent de navegador.
 HEADERS_NAVEGADOR = {
-    'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                   '(KHTML, like Gecko) Chrome/124.0 Safari/537.36'),
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'User-Agent': 'RadarLyP/1.0 (+https://libertadyprogreso.org)',
+    'Accept': 'text/html',
     'Accept-Language': 'es-AR,es;q=0.9',
 }
 
@@ -767,7 +772,9 @@ def obtener_lista_bora():
     Devuelve (normas, ok)."""
     r = get_con_reintentos(URL_PRIMERA_SECCION, HEADERS_NAVEGADOR, timeout=30, intentos=4, espera=8)
     if r is None or r.status_code != 200:
-        print("  ⚠️  No se pudo acceder a la Primera Sección del BORA.")
+        detalle = ("sin respuesta" if r is None else
+                   f"HTTP {r.status_code}: {r.text[:80].strip()!r}")
+        print(f"  ⚠️  No se pudo acceder a la Primera Sección del BORA ({detalle}).")
         return [], False
     soup = BeautifulSoup(r.text, 'html.parser')
     normas, vistas = [], set()
