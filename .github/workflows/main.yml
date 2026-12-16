@@ -29,6 +29,9 @@ permissions:
 jobs:
   escanear-bora:
     runs-on: ubuntu-latest
+    # Tope de seguridad: una corrida colgada no puede bloquear los horarios siguientes
+    # (GitHub, por defecto, la deja correr hasta 6 horas).
+    timeout-minutes: 45
 
     steps:
       - name: Descargar el repositorio
@@ -66,6 +69,9 @@ jobs:
 
       - name: Instalar Claude Code (solo si se usa el plan de Claude)
         if: steps.chequeo.outputs.correr == 'si'
+        # Si la instalación falla, el Radar corre igual (sin IA, solo keywords).
+        continue-on-error: true
+        timeout-minutes: 5
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |

@@ -50,6 +50,11 @@ CLAUDE_API_URL = "https://api.anthropic.com/v1/messages"
 # ese usuario, no de créditos de API.
 CLAUDE_CODE_OAUTH_TOKEN = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', '')
 CLAUDE_CODE_MODEL = os.environ.get('CLAUDE_CODE_MODEL') or 'haiku'
+IA_TIMEOUT_CLAUDE_CODE = 90      # segundos por llamada a "claude -p"
+
+# Frenos para que una IA caída NUNCA impida que salga el mail del día:
+IA_MAX_ERRORES_SEGUIDOS = 3      # tras N errores seguidos, se deja de consultar la IA
+IA_PRESUPUESTO_SEGUNDOS = 15 * 60  # tiempo máximo total de la fase de IA por corrida
 
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '')
 # Modelo configurable. Por defecto flash-lite: tiene MÁS cupo gratuito (más
@@ -1025,7 +1030,7 @@ def _consultar_claude_code(prompt: str) -> str:
         raise RuntimeError("no está instalado Claude Code (comando 'claude') en el runner")
     cmd = [exe, '-p', '--output-format', 'json', '--model', CLAUDE_CODE_MODEL,
            '--max-turns', '1']
-    esperas = [0, 10, 30]
+    esperas = [0, 10]
     ultimo_error = None
     # Carpeta vacía como directorio de trabajo: que no lea archivos del repo.
     with tempfile.TemporaryDirectory() as cwd:
@@ -1034,7 +1039,7 @@ def _consultar_claude_code(prompt: str) -> str:
                 time.sleep(espera)
             try:
                 r = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
-                                   timeout=180, cwd=cwd, env=os.environ.copy())
+                                   timeout=IA_TIMEOUT_CLAUDE_CODE, cwd=cwd, env=os.environ.copy())
             except subprocess.TimeoutExpired:
                 ultimo_error = RuntimeError("timeout de claude -p")
                 continue
@@ -1261,8 +1266,17 @@ def confirmar_alertas_con_ia(alertas):
 
     confirmadas, revisar, descartadas, errores = [], [], [], 0
     cuota_agotada = False
+    errores_seguidos, ia_caida, motivo_caida = 0, False, ''
+    inicio_ia = time.time()
     explicaciones = leer_explicaciones()
     for i, a in enumerate(a_revisar_ia):
+        # Freno por tiempo: si la IA viene lenta, no seguir esperando.
+        if time.time() - inicio_ia > IA_PRESUPUESTO_SEGUNDOS:
+            ia_caida, motivo_caida = True, (f"se superó el tiempo máximo de la fase de IA "
+                                            f"({IA_PRESUPUESTO_SEGUNDOS // 60} min)")
+            print(f"  🤖 ⏱️  {motivo_caida}: el resto queda sin revisar por IA")
+            sin_revisar.extend(a_revisar_ia[i:])
+            break
         expl = explicaciones.get(str(a['ID']).strip().upper(), '')
         desc = (f"Organismo: {a.get('ORGANISMO', '')}. "
                 f"Norma objetivo: {a.get('NUMERO_NORMA', '')}. "
@@ -1279,9 +1293,19 @@ def confirmar_alertas_con_ia(alertas):
         a['IA_RAZON'] = razon
         if veredicto is None:
             errores += 1
+            errores_seguidos += 1
             a['IA_RAZON'] = f"IA no disponible ({razon}); revisar manualmente"
             confirmadas.append(a); estado = "⚠️ sin respuesta"
-        elif veredicto == 'no':
+            print(f"  🤖 {a['ID']}: {estado} — {a['IA_RAZON']}")
+            if errores_seguidos >= IA_MAX_ERRORES_SEGUIDOS:
+                ia_caida, motivo_caida = True, (f"{errores_seguidos} errores seguidos; "
+                                                f"último: {razon}")
+                print(f"  🤖 🚫 IA caída ({motivo_caida}): se deja de consultar por hoy")
+                sin_revisar.extend(a_revisar_ia[i + 1:])
+                break
+            continue
+        errores_seguidos = 0
+        if veredicto == 'no':
             descartadas.append(a); estado = "✖ descarta"
         elif veredicto == 'actua' and len(evidencia) >= 15:
             a['IA_RAZON'] = f"{razon} — Evidencia: «{evidencia}»"
@@ -1305,6 +1329,13 @@ def confirmar_alertas_con_ia(alertas):
     print(f"  🤖 IA: {len(confirmadas)} firmes, {len(revisar)} para revisar, "
           f"{len(descartadas)} descartadas | {len(sin_revisar)} sin revisar por IA "
           f"(cuota_agotada={cuota_agotada}).")
+    if ia_caida:
+        enviar_alerta_error(
+            f"La IA ({IA_PROVEEDOR}) no respondió hoy",
+            f"Motivo: {motivo_caida}. El mail del día salió igual, con las coincidencias "
+            f"por keywords marcadas como 'no revisadas por IA'. Si usa Claude Code, "
+            f"revisar que el secret CLAUDE_CODE_OAUTH_TOKEN siga vigente (regenerarlo con "
+            f"'claude setup-token') y el log del paso 'Instalar Claude Code'.")
     if cuota_agotada:
         enviar_alerta_error(
             "Cuota de IA agotada hoy",
